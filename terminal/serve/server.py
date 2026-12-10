@@ -97,7 +97,9 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LEFTOVER_SETTLE_S,
     LOOPBACK_NAMES,
     LOOP_CHECK_EVERY,
+    LOOP_ANSWER_COVERAGE,
     LOOP_COVERAGE,
+    LOOP_WRAP_MIN_WORDS,
     LOOP_HISTORY_WORDS,
     LOOP_TAIL_CHARS,
     LOOP_TAIL_PERIOD,
@@ -6576,6 +6578,8 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        # #728 "wrap": a looping thinking is closed as at the budget (loop_wrapped), and the answer is watched too
+        loop_wrapped, answer_text, answer_looped, next_answer_check = False, "", False, LOOP_CHECK_EVERY
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -6777,6 +6781,8 @@ class Service:
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                    elif self.reasoning_loop_recovery == "wrap" and ev.kind == "content":
+                                        answer_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -6792,15 +6798,32 @@ class Service:
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                    wrapping = self.reasoning_loop_recovery == "wrap"
+                                    repeat_coverage = reasoning_repeat_coverage(
+                                        reasoning_text, LOOP_WRAP_MIN_WORDS if wrapping else 2000)
                                     if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
+                                        if wrapping:
+                                            if parser.clean:
+                                                # "wrap": close the thinking as the budget does and let the model answer:
+                                                # no system-prompt sentence needed, so any client's request gets it
+                                                loop_wrapped = wrap = True
+                                                break
+                                            next_loop_check = n + 1    # at the next clean point
+                                        elif self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                if (self.reasoning_loop_recovery == "wrap" and parser.state == "content"
+                                        and n >= next_answer_check and answer_text):
+                                    next_answer_check = n + LOOP_CHECK_EVERY
+                                    answer_coverage = reasoning_repeat_coverage(answer_text, LOOP_WRAP_MIN_WORDS)
+                                    if answer_coverage >= LOOP_ANSWER_COVERAGE:
+                                        repeat_coverage = answer_coverage
+                                        answer_looped = looped = True    # the answer repeats: end it, as "length"
+                                        break
                                 if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -7023,7 +7046,11 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if wrap and loop_wrapped:
+                            loop_wrapped = False
+                            print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) "
+                                  f"at {n} tokens: wrapping up the thinking (reasoning_loop_recovery: \"wrap\")", flush=True)
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
@@ -7041,6 +7068,9 @@ class Service:
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
+                    elif answer_looped:
+                        print(f"[strata] the answer repeated the same passages (coverage={repeat_coverage:.3f}) at "
+                              f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"wrap\")", flush=True)
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
@@ -10459,11 +10489,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true) | "wrap"
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
+    if recovery is not False and recovery not in ("stop", "recover", "wrap"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)

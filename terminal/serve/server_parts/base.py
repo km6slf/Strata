@@ -153,6 +153,13 @@ LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reason
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
 
 
+LOOP_WRAP_MIN_WORDS = 500       # "wrap": the words a reasoning or an answer needs before it is looked at
+
+
+LOOP_ANSWER_COVERAGE = 0.6       # "wrap": the share of an answer's recent words in repeated passages that ends it (a
+                                 # higher bar than the thinking's: a table or code repeats more than prose does)
+
+
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
 
 
@@ -162,7 +169,7 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
-def reasoning_repeat_coverage(text):
+def reasoning_repeat_coverage(text, min_words=2000):
     """Coverage of recent words by 12-word passages seen at least three times.
 
     Only reasoning is supplied. The history (the last LOOP_HISTORY_WORDS words) detects repeated verification passes
@@ -177,7 +184,7 @@ def reasoning_repeat_coverage(text):
         return 1.0
     words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
     width, window = 12, 2000
-    if len(words) < window:
+    if len(words) < min(window, min_words):     # "wrap" (#728) looks from LOOP_WRAP_MIN_WORDS; the others from 2,000
         return 0.0
     grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
     counts = collections.Counter(grams)
