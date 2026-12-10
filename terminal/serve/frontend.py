@@ -1835,6 +1835,33 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+def near_tool_name(name, schemas) -> str | None:
+    """The one declared tool `name` is a slip of: the same last `_` part (`tabs`), and the part before it at most two
+    letters off (`nobrowser` for `nanobrowser`); None when the setting is off, when nothing is that close, or when more
+    than one declared name fits.  A half-written name (`nobrowser_ta`) or another action (`nanobrowser_list`) never
+    fits: the last part must match exactly.  A `__` name is left alone: a differing MCP server name is not guessed."""
+    import difflib
+    if os.environ.get("STRATA_TOOL_NAME_REPAIR", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    if not isinstance(name, str) or "_" not in name or len(name) < 6:
+        return None
+    if "__" in name:
+        return None     # an MCP name (`mcp__server__tool`) whose server differs is never guessed (test_tool_name_alias)
+    head, _, tail = name.rpartition("_")
+    fits = []
+    for declared in schemas:
+        if not isinstance(declared, str) or "_" not in declared:
+            continue
+        dhead, _, dtail = declared.rpartition("_")
+        if dtail != tail or not dhead or dhead == head:
+            continue
+        match = difflib.SequenceMatcher(None, head, dhead)
+        edits = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in match.get_opcodes() if op != "equal")
+        if edits <= 2 and match.ratio() >= 0.8:
+            fits.append(declared)
+    return fits[0] if len(fits) == 1 else None
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -1959,7 +1986,16 @@ class OutputParser:
         none declared, only where `declared_only` is off."""
         if not self.schemas:
             return not self.declared_only
-        return name in self.schemas or name in self.aliases or self.deferred
+        if name in self.schemas or name in self.aliases or self.deferred:
+            return True
+        near = near_tool_name(name, self.schemas)
+        if near:
+            # a slip of a letter or two in a declared tool's name (`nobrowser_tabs` for `nanobrowser_tabs`) runs that tool
+            # instead of ending the turn with the call as text; STRATA_TOOL_NAME_REPAIR=0 turns it off
+            self.aliases[name] = near
+            print(f"[strata] tool name repaired: {name} -> {near}", flush=True)
+            return True
+        return False
 
     def _loose_open(self, after: str):
         """#3441: `after` (text after a `<tool_call>`, whitespace dropped) opens a call in a drifted form that names a
